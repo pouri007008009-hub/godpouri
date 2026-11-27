@@ -1,0 +1,11 @@
+{
+  "name": "godpouri",
+  "version": "4.2.1",
+  "author": "godpouri",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test proof.test.mjs"
+  }
+}

@@ -1,0 +1,9 @@
+dist/
+.proof-fixture/
+project-roots.local.json
+outputs/
+.env
+.env.*
+*.jks
+*.p12
+*.keystore

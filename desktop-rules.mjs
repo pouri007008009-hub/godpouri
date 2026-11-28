@@ -1,13 +1,17 @@
-// این کد مال گادپوریه — قواعد مشترک مسیر و متن بین پل ویندوز و افزونه.
 export const DESKTOP_TEXT_LIMIT = 24 * 1024;
 export const WINDOWS_SOURCE_LIMIT = 256 * 1024;
+const desktopEncoder = new TextEncoder();
+const ambiguousDisplay = /\p{Bidi_Control}/u;
 const blockedName = /^(?:\.|node_modules$|__pycache__$|AppData$|Windows$|Program Files(?: \(x86\))?$)|~\d|(?:^|[-_. ])(?:credentials?|secrets?|tokens?|passwords?|private[-_ ]?keys?|(?:student|patient)[-_ ]?(?:records?|data|scores?)|database[-_ ]?dump)(?:$|[-_. ])/i;
 const windowsDevice = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+export const windowsDirectoryPatterns = { blocked: blockedName.source, device: windowsDevice.source };
 const textExtension = /\.(?:txt|md|markdown|log|json|jsonc|yml|yaml|toml|ini|xml|html?|css|js|jsx|ts|tsx|mjs|cjs|py|ps1|sh|sql|csv|tsv)$/i;
 
 export function windowsRoot(value) {
   if (value === undefined) return 'desktop';
-  if (typeof value !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(value)) throw new Error('Choose a registered Windows folder alias');
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(value)) {
+    throw new Error('Choose a registered Windows folder alias');
+  }
   return value;
 }
 
@@ -19,17 +23,18 @@ export function windowsQuery(value) {
 }
 
 export function windowsLineRange(first, count) {
-  if (!Number.isSafeInteger(first) || first < 1 || first > WINDOWS_SOURCE_LIMIT ||
-      !Number.isSafeInteger(count) || count < 1 || count > 240) throw new Error('Choose a valid line range (up to 240 lines)');
+  const validStart = Number.isSafeInteger(first) && first >= 1 && first <= WINDOWS_SOURCE_LIMIT;
+  const validCount = Number.isSafeInteger(count) && count >= 1 && count <= 240;
+  if (!validStart || !validCount) throw new Error('Choose a valid line range (up to 240 lines)');
   return { first, count };
 }
 
 export function desktopRelative(value, allowRoot = false) {
-  // گادپوری: این مسیر از چت می‌آید؛ فقط جزءهای نسبی و شناخته‌شده را قبول کن.
   if (allowRoot && (value === undefined || value === '')) return '';
-  if (typeof value !== 'string' || !value || value.length > 220 || /[<>:"|?*\u0000-\u001f]/u.test(value)) {
+  if (typeof value !== 'string' || !value || value.length > 220 || /[<>:"|?*\u0000-\u001f]/u.test(value) || ambiguousDisplay.test(value)) {
     throw new Error('Invalid project-relative path');
   }
+  // توی چت مسیر ویندوز رو گاهی با بک‌اسلش می‌نویسن. هر تکه رو بعد از یکدست کردن جداکننده‌ها چک کن.
   const parts = value.replace(/\\/g, '/').split('/');
   if (parts.some(part => !part || part === '..' || /[. ]$/.test(part) || blockedName.test(part) || windowsDevice.test(part))) {
     throw new Error('That path is outside the allowed project scope');
@@ -47,21 +52,23 @@ export function checkDesktopText(text) {
 }
 
 export function desktopReplacement(original, before, after) {
-  // اگر دو جای فایل شبیه هم باشند، از حدس زدن محل تغییر صرف‌نظر می‌کنیم.
-  const encoder = new TextEncoder();
   if (typeof before !== 'string' || typeof after !== 'string' || !before || before === after ||
-      encoder.encode(before).length > 300 || encoder.encode(after).length > 300) {
+      desktopEncoder.encode(before).length > 300 || desktopEncoder.encode(after).length > 300) {
     throw new Error('Choose one short, literal text replacement');
   }
   const start = original.indexOf(before);
-  if (start < 0 || original.indexOf(before, start + 1) >= 0) throw new Error('The original text must occur exactly once');
+  // جست‌وجوی دوم رو یک حرف جلوتر شروع کن تا دو تطابقِ روی هم رو هم ببینیم.
+  if (start < 0 || original.indexOf(before, start + 1) >= 0) {
+    throw new Error('The original text must occur exactly once');
+  }
   const updated = original.slice(0, start) + after + original.slice(start + before.length);
-  if (encoder.encode(updated).length > DESKTOP_TEXT_LIMIT) throw new Error('The updated file is too large for this version');
+  if (desktopEncoder.encode(updated).length > DESKTOP_TEXT_LIMIT) throw new Error('The updated file is too large for this version');
   checkDesktopText(updated);
   return updated;
 }
 
 export async function desktopHash(data) {
-  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+  const bytes = typeof data === 'string' ? desktopEncoder.encode(data) : data;
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }

@@ -1,5 +1,5 @@
-// این کد مال گادپوریه — نقطهٔ ورود افزونهٔ خصوصی ChatGPT.
 const FILE_NAME = 'demo-settings.txt';
+const SERVER_VERSION = '4.5.0';
 const STATE_KEY = 'test-file-state.json';
 const THEMES = new Set(['light', 'dark']);
 const VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
@@ -14,6 +14,8 @@ const previewDescription = 'از godpouri پیش‌نمایش دقیق بگیر�
 const tools = [
   ...desktopTools(),
   ...androidTools(),
+  ...attendedTools(),
+  ...pathTools(),
   {
     name: 'read_demo_file', title: 'وضعیت فایل آزمایشی',
     description: 'مقدار آخرین بازخوانی تأییدشده از فایل ویندوز و وضعیت در انتظار، لغوشده، یا اعمال‌شده را می‌خواند.',
@@ -26,8 +28,23 @@ const tools = [
 const json = (value, status = 200) => Response.json(value, { status, headers: CACHE });
 const reply = (message, other = {}) => ({ content: [{ type: 'text', text: message }], ...other });
 const fail = message => reply(message, { isError: true });
-const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const base64url = value => btoa(String.fromCharCode(...value)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function chatData(value) {
+  const data = String(value);
+  // متن فایل ممکنه خودش کد یا لینک Markdown باشه. حصار رو از بلندترین بک‌تیک داخل متن بلندتر بگیر.
+  let width = 3;
+  for (const match of data.matchAll(/`+/g)) width = Math.max(width, match[0].length + 1);
+  const fence = '`'.repeat(width);
+  return fence + '\n' + data + '\n' + fence;
+}
+const htmlEntities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = value => String(value).replace(/[&<>"']/g, character => htmlEntities[character]);
+function base64url(value) {
+  let binary = '';
+  for (let offset = 0; offset < value.length; offset += 16_384) {
+    binary += String.fromCharCode(...value.subarray(offset, offset + 16_384));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
 const fromBase64url = value => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 
 async function hmacKey(secret) {
@@ -54,11 +71,20 @@ async function verify(token, purpose, owner, secret) {
   }
 }
 
-function trustedOwner(request, env) {
-  // گادپوری: هویت معتبر را Sites می‌فرستد و فقط حساب صاحب همین نصب پذیرفته می‌شود.
+async function trustedOwner(request, env) {
+  // این دو هدر رو از درگاه Sites می‌گیریم. اگه مسیر میزبانی عوض شد، منبع هویت رو دوباره بررسی کن.
   const email = request.headers.get('oai-authenticated-user-email')?.toLowerCase();
   const id = request.headers.get('oai-authenticated-user-id');
-  return id && email && email === env.OWNER_EMAIL?.toLowerCase() ? email : null;
+  if (!id || !email || email !== env.OWNER_EMAIL?.toLowerCase()) return null;
+  if (env.OWNER_USER_ID) return id === env.OWNER_USER_ID ? id : null;
+  const key = 'account/owner-id.json';
+  const expected = await desktopHash(['owner-id', env.SITE_ORIGIN, id].join('\n'));
+  const pinned = await env.BUCKET.get(key);
+  if (pinned) return (await pinned.json()).tag === expected ? id : null;
+  // اولین ورود مالک رو با شناسهٔ همین سایت ثبت کن. دفعهٔ بعد همون حساب باید برگرده.
+  if (await env.BUCKET.put(key, JSON.stringify({ tag: expected }), firstWrite())) return id;
+  const concurrent = await env.BUCKET.get(key);
+  return concurrent && (await concurrent.json()).tag === expected ? id : null;
 }
 
 async function ownerBinding(owner, secret) {
@@ -74,10 +100,19 @@ function validJob(job) {
 async function readState(bucket) {
   const object = await bucket.get(STATE_KEY);
   if (!object) return { state: INITIAL, etag: null };
-  return { state: await object.json(), etag: object.etag };
+  const state = await object.json();
+  const job = state.pending;
+  if (job && !(job.approvedAt + 15 * 60_000 > Date.now())) {
+    const last = { outcome: 'unconfirmed', id: job.id, after: job.after };
+    await writeState(bucket, object.etag, { ...state, pending: null, last });
+    const refreshed = await bucket.get(STATE_KEY);
+    return refreshed ? { state: await refreshed.json(), etag: refreshed.etag } : { state: INITIAL, etag: null };
+  }
+  return { state, etag: object.etag };
 }
 
 async function writeState(bucket, etag, state) {
+  // دو تب ممکنه هم‌زمان فرم رو بفرستن. فقط تبی باید جلو بره که هنوز همون نسخه رو می‌بینه.
   const onlyIf = etag ? { etagMatches: etag } : new Headers({ 'if-none-match': '*' });
   return !!await bucket.put(STATE_KEY, JSON.stringify(state), { onlyIf, httpMetadata: { contentType: 'application/json' } });
 }
@@ -96,6 +131,7 @@ function statusText(state) {
   if (state.pending) return 'تأیید ثبت شده است و بازخوانی فایل ویندوز هنوز نرسیده.';
   if (state.last?.outcome === 'written') return 'فایل ویندوز نوشته و بازخوانی شده است.';
   if (state.last?.outcome === 'cancelled') return 'پیشنهاد لغو شد و فایل تغییر نکرد.';
+  if (state.last?.outcome === 'unconfirmed') return 'مهلت رسید تمام شد. مقدار فایل آزمایشی را روی دستگاه بررسی کن.';
   return 'تغییری ثبت نشده است.';
 }
 
@@ -116,7 +152,10 @@ async function readBody(request, type, limit = 8192) {
   }
   const bytes = new Uint8Array(length);
   let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
   return dec.decode(bytes);
 }
 
@@ -132,23 +171,26 @@ async function readJson(request, limit) {
 }
 
 async function mcp(request, env) {
-  const body = await readJson(request);
+  const body = await readJson(request, 1_000_000);
   if (!body || body.jsonrpc !== '2.0') return json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid MCP request' } }, 400);
   const { id, method, params = {} } = body;
   if (id == null) return new Response(null, { status: 202, headers: CACHE });
   const ok = result => json({ jsonrpc: '2.0', id, result });
-  if (method === 'server/discover' || method === 'initialize') return ok({
-    supportedVersions: VERSIONS,
-    protocolVersion: VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : VERSIONS[0],
-    serverInfo: { name: 'godpouri', version: '4.2.1' },
-    capabilities: { tools: {} }
-  });
+  if (method === 'server/discover' || method === 'initialize') {
+    const protocolVersion = VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : VERSIONS[0];
+    return ok({
+      supportedVersions: VERSIONS, protocolVersion,
+      serverInfo: { name: 'godpouri', version: SERVER_VERSION },
+      capabilities: { tools: {} }
+    });
+  }
   if (method === 'tools/list') return ok({ tools });
   if (method !== 'tools/call') return json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method unavailable' } });
-  const owner = trustedOwner(request, env);
+  const owner = await trustedOwner(request, env);
   if (!owner) return ok(fail('این ابزار فقط برای مالک حساب godpouri در دسترس است.'));
   const name = params?.name;
   if (!tools.some(tool => tool.name === name)) return ok(fail('این ابزار در نسخهٔ فعلی در دسترس نیست.'));
+  if (deviceActionTools.has(name)) return ok(await callDeviceAction(name, params.arguments ?? {}, owner, env));
   if (windowsFileActions.has(name)) return ok(await callDesktopTool(name, params.arguments ?? {}, owner, env));
   if (androidActions.has(name)) return ok(await callAndroidTool(name, params.arguments ?? {}, owner, env));
   const { state } = await readState(env.BUCKET);
@@ -172,7 +214,42 @@ async function mcp(request, env) {
   ].join('\n'), { structuredContent: { ...shown, review_url } }));
 }
 
-const css = 'html{color-scheme:light dark}body{font:1.05rem/1.65 system-ui,sans-serif;margin:0;padding:1.25rem}main{max-width:38rem;margin:5vh auto;border:1px solid #8888;border-radius:1rem;padding:clamp(1rem,4vw,2rem)}h1{font-size:1.5rem;line-height:1.35}pre{direction:ltr;text-align:left;background:#8882;padding:.75rem;border-radius:.5rem;overflow:auto}button{font:inherit;margin:.35rem 0 .35rem .4rem;padding:.45rem .8rem;min-height:44px;border:1px solid #888;border-radius:.45rem;cursor:pointer}button[value=apply]{background:#11644e;color:white}a:focus-visible,button:focus-visible{outline:3px solid #347ff0;outline-offset:3px}a{color:LinkText}';
+const css = `
+  html { color-scheme: light dark; }
+  body {
+    font: 1.05rem/1.65 system-ui, sans-serif;
+    margin: 0;
+    padding: 1.25rem;
+  }
+  main {
+    max-width: 38rem;
+    margin: 5vh auto;
+    padding: clamp(1rem, 4vw, 2rem);
+    border: 1px solid #8888;
+    border-radius: 1rem;
+  }
+  h1 { font-size: 1.5rem; line-height: 1.35; }
+  pre {
+    direction: ltr;
+    text-align: left;
+    background: #8882;
+    padding: .75rem;
+    border-radius: .5rem;
+    overflow: auto;
+  }
+  button {
+    font: inherit;
+    margin: .35rem 0 .35rem .4rem;
+    padding: .45rem .8rem;
+    min-height: 44px;
+    border: 1px solid #888;
+    border-radius: .45rem;
+    cursor: pointer;
+  }
+  button[value=apply] { background: #11644e; color: white; }
+  a { color: LinkText; }
+  a:focus-visible, button:focus-visible { outline: 3px solid #347ff0; outline-offset: 3px; }
+`;
 function page(title, body, status = 200, cookie) {
   const nonce = base64url(crypto.getRandomValues(new Uint8Array(18)));
   const headers = {
@@ -190,20 +267,24 @@ function page(title, body, status = 200, cookie) {
 
 const statusLink = '<p><a href="/">مشاهدهٔ وضعیت فایل</a></p>';
 const cookieAttributes = '; Path=/review; Secure; HttpOnly; SameSite=Strict';
+
+function decisionForm(csrf, confirmLabel) {
+  return '<form method="post"><input type="hidden" name="csrf" value="' + escapeHtml(csrf) + '">' +
+    '<button type="submit" name="decision" value="apply">' + escapeHtml(confirmLabel) + '</button>' +
+    '<button type="submit" name="decision" value="cancel">لغو پیشنهاد</button></form>';
+}
+
 function formPage(review, csrf) {
   const shown = details(review.before, review.after);
   const body = '<p>فایل <code dir="ltr">' + escapeHtml(shown.file) + '</code></p>' +
     '<p>' + escapeHtml(shown.reason) + '</p><p>' + escapeHtml(shown.impact) + '</p>' +
     '<pre aria-label="مقدار فعلی و مقدار پیشنهادی">- ' + escapeHtml(shown.before) + '\n+ ' + escapeHtml(shown.after) + '</pre>' +
     '<p>برای نوشتن همین تغییر، دکمهٔ تأیید را بزن.</p>' +
-    '<form method="post"><input type="hidden" name="csrf" value="' + escapeHtml(csrf) + '">' +
-    '<button type="submit" name="decision" value="apply">تأیید و اعمال تغییر</button>' +
-    '<button type="submit" name="decision" value="cancel">لغو پیشنهاد</button></form>' + statusLink;
+    decisionForm(csrf, 'تأیید و اعمال تغییر') + statusLink;
   return page('بررسی تغییر فایل', body, 200, COOKIE + '=' + csrf + cookieAttributes + '; Max-Age=900');
 }
 
 async function readDecision(request, env, purpose, owner, id, cookieName) {
-  // کلیک روی لینک فقط صفحه را باز می‌کند. اجرای واقعی به فرم و اثبات همان صفحه نیاز دارد.
   const fetchSite = request.headers.get('sec-fetch-site');
   const origin = request.headers.get('origin');
   const referrer = request.headers.get('referer');
@@ -212,16 +293,21 @@ async function readDecision(request, env, purpose, owner, id, cookieName) {
       fetchSite === 'cross-site' || fetchSite === 'same-site') return null;
   const raw = await readBody(request, 'application/x-www-form-urlencoded', 2048);
   const fields = new URLSearchParams(raw ?? '');
+  // فرم هرکدوم از این فیلدها رو یک بار می‌فرسته. با دو مقدار، معلوم نیست کدوم تصمیم کاربر بوده.
+  if (fields.getAll('decision').length !== 1 || fields.getAll('csrf').length !== 1) return null;
   const csrf = fields.get('csrf');
-  const cookie = request.headers.get('cookie')?.split(';').map(item => item.trim()).find(item => item.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
-  const proof = csrf && cookie === csrf ? await verify(csrf, purpose, owner, env.APPROVAL_KEY) : null;
   const decision = fields.get('decision');
-  return proof?.id === id && ['apply', 'cancel'].includes(decision) &&
-    fields.getAll('decision').length === 1 && fields.getAll('csrf').length === 1 ? decision : null;
+  if (!csrf || !['apply', 'cancel'].includes(decision)) return null;
+  const prefix = cookieName + '=';
+  const cookie = request.headers.get('cookie')?.split(';')
+    .map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
+  if (cookie !== csrf) return null;
+  const proof = await verify(csrf, purpose, owner, env.APPROVAL_KEY);
+  return proof?.id === id ? decision : null;
 }
 
 async function reviewPage(request, token, env) {
-  const identity = trustedOwner(request, env);
+  const identity = await trustedOwner(request, env);
   const owner = identity ? await ownerBinding(identity, env.APPROVAL_KEY) : null;
   const review = owner ? await verify(token, 'review', owner, env.APPROVAL_KEY) : null;
   if (!review) return page('پیشنهاد در دسترس نیست', '<p>با حساب مالک وارد شو یا پیش‌نمایش تازه از چت بگیر.</p>', 403);
@@ -250,14 +336,15 @@ async function reviewPage(request, token, env) {
 }
 
 async function hasBridgeAccess(request, env) {
-  return sameBridgeKey(request.headers.get('x-demo-bridge'), env.BRIDGE_KEY);
+  return sameBridgeKey(request.headers.get('x-demo-bridge'), bridgeKeyFor(env,'windows',request.headers.get('x-godpouri-key-slot')));
 }
 
 async function sameBridgeKey(given, expected) {
   if (![given, expected].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) return false;
-  const [a, b] = await Promise.all([given, expected].map(async value => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(value)))));
+  const hashes = await Promise.all([given, expected].map(value => crypto.subtle.digest('SHA-256', enc.encode(value))));
+  const [receivedHash, expectedHash] = hashes.map(hash => new Uint8Array(hash));
   let different = 0;
-  for (let i = 0; i < a.length; i++) different |= a[i] ^ b[i];
+  for (let i = 0; i < receivedHash.length; i++) different |= receivedHash[i] ^ expectedHash[i];
   return different === 0;
 }
 
@@ -276,6 +363,11 @@ async function bridge(request, env) {
   if (!state.pending && state.last?.outcome === 'written' && state.last.id === receipt.id && readback === 'theme=' + state.theme + '\n') {
     return json({ ok: true });
   }
+  if (!state.pending && state.last?.outcome === 'unconfirmed' && state.last.id === receipt.id &&
+      THEMES.has(state.last.after) && readback === 'theme=' + state.last.after + '\n') {
+    const next = { ...state, revision: state.revision + 1, theme: state.last.after, last: { outcome: 'written', id: receipt.id } };
+    return await writeState(env.BUCKET, etag, next) ? json({ ok: true }) : json({ error: 'State changed' }, 409);
+  }
   if (!validJob(state.pending) || state.pending.id !== receipt.id || readback !== 'theme=' + state.pending.after + '\n') {
     return json({ error: 'Readback does not match the approval' }, 409);
   }
@@ -288,23 +380,45 @@ export default {
     try {
       const url = new URL(request.url);
       if (url.origin !== env.SITE_ORIGIN) return json({ error: 'Unknown origin' }, 421);
+      const pairing = /^\/bridge-handshake\/(windows|android)$/.exec(url.pathname);
+      if (pairing && request.method === 'GET') {
+        const challenge = url.searchParams.get('challenge');
+        if (!/^[a-f0-9-]{36}$/.test(challenge ?? '')) return json({ error: 'Invalid challenge' }, 400);
+        const slot = pairing[1] === 'windows' && url.searchParams.get('pair') === 'personal' ? 'personal' : 'primary';
+        const key = bridgeKeyFor(env, pairing[1], slot);
+        if (!digestPattern.test(key ?? '')) return json({ error: 'Device pairing is not configured' }, 503);
+        const tag = slot === 'personal' ? 'windows-personal' : pairing[1];
+        const message = ['godpouri-pair', tag, url.origin, challenge].join('\n');
+        const mac = await crypto.subtle.sign('HMAC', await hmacKey(key), enc.encode(message));
+        return json({ proof: base64url(new Uint8Array(mac)) });
+      }
       if (url.pathname === '/mcp') {
         return request.method === 'POST' ? await mcp(request, env) : new Response(null, { status: 405, headers: { ...CACHE, allow: 'POST' } });
+      }
+      const bridgeRoutes = {
+        '/bridge': 'windows', '/desktop-bridge': 'windows', '/android-bridge': 'android',
+        '/device-bridge/windows': 'windows', '/device-bridge/android': 'android'
+      };
+      if (Object.hasOwn(bridgeRoutes, url.pathname)) {
+        const refused = await deviceSession(request, bridgeRoutes[url.pathname], env);
+        if (refused) return refused;
       }
       if (url.pathname === '/bridge') return await bridge(request, env);
       if (url.pathname === '/desktop-bridge') return await desktopBridge(request, env);
       if (url.pathname === '/android-bridge') return await androidBridge(request, env);
+      const deviceRoute = /^\/device-bridge\/(windows|android)$/.exec(url.pathname);
+      if (deviceRoute) return await deviceActionBridge(request, deviceRoute[1], env);
       const androidRoute = /^\/android-review\/([\w.-]+)$/.exec(url.pathname);
       if (androidRoute) return await androidReview(request, androidRoute[1], env);
       if (url.pathname === '/android-status' && request.method === 'GET') {
-        if (!trustedOwner(request, env)) return page('وضعیت گوشی', '<p>با حساب مالک وارد شو.</p>', 403);
+        if (!await trustedOwner(request, env)) return page('وضعیت گوشی', '<p>با حساب مالک وارد شو.</p>', 403);
         const status = androidStatus((await readAndroidState(env.BUCKET)).state);
         return page('وضعیت گوشی', '<p role="status">' + escapeHtml(status.message) + '</p>');
       }
       const desktopRoute = /^\/desktop-review\/([\w.-]+)$/.exec(url.pathname);
       if (desktopRoute) return await desktopReview(request, desktopRoute[1], env);
       if (url.pathname === '/desktop-status' && request.method === 'GET') {
-        if (!trustedOwner(request, env)) return page('وضعیت تغییر فایل ویندوز', '<p>با حساب مالک وارد شو.</p>', 403);
+        if (!await trustedOwner(request, env)) return page('وضعیت تغییر فایل ویندوز', '<p>با حساب مالک وارد شو.</p>', 403);
         const { state } = await readDesktopState(env.BUCKET);
         const status = desktopStatus(state);
         return page('وضعیت تغییر فایل ویندوز', (status.path ? '<p><code dir="ltr">' + escapeHtml(windowsPathLabel(status.root, status.path)) + '</code></p>' : '') +
@@ -313,7 +427,7 @@ export default {
       const reviewRoute = /^\/review\/([\w.-]+)$/.exec(url.pathname);
       if (reviewRoute) return await reviewPage(request, reviewRoute[1], env);
       if (url.pathname === '/' && request.method === 'GET') {
-        if (!trustedOwner(request, env)) return page('godpouri', '<p>برای دیدن وضعیت با حساب مالک وارد شو.</p>', 403);
+        if (!await trustedOwner(request, env)) return page('godpouri', '<p>برای دیدن وضعیت با حساب مالک وارد شو.</p>', 403);
         const { state } = await readState(env.BUCKET);
         return page('وضعیت فایل آزمایشی', '<p lang="en" dir="ltr"><code>' + escapeHtml(FILE_NAME + ' · theme=' + state.theme) +
           '</code></p><p role="status">' + escapeHtml(statusText(state)) + '</p>');

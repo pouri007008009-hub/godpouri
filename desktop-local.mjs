@@ -1,17 +1,32 @@
-// این کد مال گادپوریه — دسترسی واقعی ویندوز از همین پل محلی می‌گذرد.
 import { execFile } from 'node:child_process';
 import { lstat, realpath, opendir, open, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { DESKTOP_TEXT_LIMIT, WINDOWS_SOURCE_LIMIT, desktopRelative, desktopTextName, checkDesktopText, desktopReplacement,
-  desktopHash, windowsRoot, windowsQuery, windowsLineRange } from './desktop-rules.mjs';
+import { runWindowsScript, systemPowerShell } from './windows-native.mjs';
+import {
+  DESKTOP_TEXT_LIMIT, WINDOWS_SOURCE_LIMIT, checkDesktopText, desktopHash, desktopRelative,
+  desktopReplacement, desktopTextName, windowsDirectoryPatterns, windowsLineRange, windowsQuery, windowsRoot
+} from './desktop-rules.mjs';
 
 const runFile = promisify(execFile);
 const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
-const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+function sameFile(before, current) {
+  return before.dev === current.dev && before.ino === current.ino &&
+    before.size === current.size && before.mtimeMs === current.mtimeMs && before.ctimeMs === current.ctimeMs;
+}
+
+function allowedEntryPath(path) {
+  try {
+    desktopRelative(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function openRoot(alias, folder, writable) {
   const info = await lstat(folder);
@@ -26,17 +41,19 @@ async function openRoot(alias, folder, writable) {
 export async function loadWindowsRoots(desktop, localConfig) {
   const roots = new Map();
   if (desktop) roots.set('desktop', await openRoot('desktop', desktop, true));
-  let bytes;
+  let configText;
   try {
     const info = await lstat(localConfig);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 8192) throw new Error('Invalid local folder configuration');
-    bytes = await readFile(localConfig, 'utf8');
+    configText = await readFile(localConfig, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return roots;
     throw error;
   }
-  const configured = JSON.parse(bytes);
+  const configured = JSON.parse(configText);
   if (!Array.isArray(configured) || configured.length > 12) throw new Error('Register at most 12 project folders locally');
+  const home = normalize(homedir());
+  const protectedHomePaths = [home, join(home, 'Documents'), join(home, 'Downloads'), join(home, 'AppData')].map(normalize);
   for (const entry of configured) {
     const alias = windowsRoot(entry?.alias);
     const rawFolder = entry?.path;
@@ -44,14 +61,15 @@ export async function loadWindowsRoots(desktop, localConfig) {
         (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(rawFolder)) ||
         typeof entry.writable !== 'boolean') throw new Error('Invalid registered project folder');
     const folder = resolve(rawFolder);
-    const home = normalize(homedir());
-    const protectedHomePaths = [home, join(home, 'Documents'), join(home, 'Downloads'), join(home, 'AppData')].map(normalize);
     const insideHome = relative(home, normalize(folder)).split(sep);
-    if (folder === resolve(folder, '..') || protectedHomePaths.includes(normalize(folder)) ||
+    const homeRelativeToFolder = relative(normalize(folder), home);
+    const containsHome = !isAbsolute(homeRelativeToFolder) && homeRelativeToFolder !== '..' && !homeRelativeToFolder.startsWith('..' + sep);
+    const pathParts = folder.slice(process.platform === 'win32' ? 3 : 1).split(sep);
+    if (folder === resolve(folder, '..') || containsHome || protectedHomePaths.includes(normalize(folder)) ||
         (normalize(folder).startsWith(home + sep) && ['appdata', '.ssh', '.codex', '.aws', '.azure'].includes(insideHome[0])) ||
-        folder.slice(process.platform === 'win32' ? 3 : 1).split(sep).some(part => {
-          try { desktopRelative(part); return false; } catch { return true; }
-        })) throw new Error('Choose a specific project folder');
+        pathParts.some(part => !allowedEntryPath(part))) {
+      throw new Error('Choose a specific project folder');
+    }
     roots.set(alias, await openRoot(alias, folder, entry.writable));
   }
   return roots;
@@ -60,7 +78,7 @@ export async function loadWindowsRoots(desktop, localConfig) {
 export async function discoverWindowsDesktop() {
   if (process.platform !== 'win32') throw new Error('This device bridge currently supports Windows');
   const command = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write([Environment]::GetFolderPath('DesktopDirectory'))";
-  const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+  const { stdout } = await runFile(systemPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', command], {
     windowsHide: true, timeout: 8000, encoding: 'utf8', maxBuffer: 4096
   });
   const folder = stdout.trim();
@@ -70,7 +88,7 @@ export async function discoverWindowsDesktop() {
 
 async function resolveDesktop(profile, name, directory = false) {
   const root = profile.folder;
-  // قبل از خواندن یا نوشتن، مطمئن شو پوشه به مقصد دیگری عوض نشده است.
+  // ممکنه همون اسم از دیروز مونده باشه ولی پوشه عوض شده باشه. شناسه‌ای رو بسنج که موقع اتصال گرفتیم.
   const rootInfo = await lstat(root, { bigint: true });
   if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() ||
       rootInfo.dev !== profile.identity.dev || rootInfo.ino !== profile.identity.ino ||
@@ -91,6 +109,22 @@ async function resolveDesktop(profile, name, directory = false) {
     throw new Error(directory ? 'Project folder not found' : 'File is not a regular unlinked file');
   }
   return { path, info, subpath };
+}
+
+function selectLines(text, path, { first, count }) {
+  // پایان خط رو نگه دار که متن CRLF ویندوز عین فایل به چت برسه.
+  const lines = text.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? [];
+  if (first > Math.max(lines.length, 1)) throw new Error('The starting line is beyond the end of the file');
+
+  const selected = [];
+  let size = 0;
+  for (const line of lines.slice(first - 1, first - 1 + count)) {
+    size += Buffer.byteLength(line);
+    if (size > DESKTOP_TEXT_LIMIT) break;
+    selected.push(line);
+  }
+  if (lines.length && !selected.length) throw new Error('The requested line exceeds 24 KiB');
+  return { path, text: selected.join(''), totalLines: lines.length, first, lineCount: selected.length };
 }
 
 async function readText(root, name, { range, forEdit = false } = {}) {
@@ -114,23 +148,18 @@ async function readText(root, name, { range, forEdit = false } = {}) {
     const checked = await resolveDesktop(root, subpath);
     if (!sameFile(info, checked.info) || bytesRead !== info.size) throw new Error('The file changed while it was being read');
     const bytes = buffer.subarray(0, bytesRead);
-    // گادپوری: نتیجهٔ خواندن برش‌خورده هم از بررسی کل متن عبور می‌کند.
+    // حتی برای دو خط هم کل متن رو بررسی کن. ممکنه کلید دسترسی توی بخش دیگه‌ای از فایل باشه.
     const text = textDecoder.decode(bytes);
     checkDesktopText(text);
-    if (range) {
-      const lines = text.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? [];
-      if (range.first > Math.max(lines.length, 1)) throw new Error('The starting line is beyond the end of the file');
-      const selected = [];
-      let size = 0;
-      for (const line of lines.slice(range.first - 1, range.first - 1 + range.count)) {
-        size += Buffer.byteLength(line);
-        if (size > DESKTOP_TEXT_LIMIT) break;
-        selected.push(line);
-      }
-      if (lines.length && !selected.length) throw new Error('The requested line exceeds 24 KiB');
-      return { path: subpath, text: selected.join(''), totalLines: lines.length, first: range.first, lineCount: selected.length };
+    if (range) return selectLines(text, subpath, range);
+    const file = { path, subpath, text, hash: await desktopHash(bytes) };
+    if (forEdit) {
+      const identity = await handle.stat({ bigint: true });
+      file.device = String(identity.dev);
+      file.inode = String(identity.ino);
+      file.fileStamp = await desktopHash([root.stamp, file.device, file.inode].join('\n'));
     }
-    return { path, subpath, text, hash: await desktopHash(bytes) };
+    return file;
   } finally {
     await handle.close();
   }
@@ -143,8 +172,11 @@ async function listFolder(root, name) {
   let inspected = 0;
   let truncated = false;
   for await (const item of current) {
-    if (++inspected > 400 || entries.length >= 80) { truncated = true; break; }
-    try { desktopRelative(item.name); } catch { continue; }
+    if (++inspected > 400 || entries.length >= 80) {
+      truncated = true;
+      break;
+    }
+    if (!allowedEntryPath(item.name)) continue;
     if (item.isSymbolicLink() || (!item.isFile() && !item.isDirectory())) continue;
     entries.push({ name: item.name, kind: item.isDirectory() ? 'folder' : 'file' });
   }
@@ -158,21 +190,26 @@ async function findNames(root, from, query) {
   const needle = query.toLowerCase();
   let inspected = 0;
   let truncated = false;
-  // سقف بازدید برای این است که جست‌وجوی یک نام، پل را معطل نکند.
+  // حد بازدید رو جدا از تعداد جواب‌ها نگه دار. یه اسم کمیاب ممکنه توی هیچ‌کدوم از پوشه‌ها نباشه.
   for (const { name, depth } of folders) {
     const { path } = await resolveDesktop(root, name, true);
     for await (const item of await opendir(path)) {
       if (++inspected > 1600 || matches.length >= 50) return { folder: from, matches, truncated: true };
       const child = name ? name + '/' + item.name : item.name;
-      try { desktopRelative(child); } catch { continue; }
+      if (!allowedEntryPath(child)) continue;
       if (item.isSymbolicLink() || (!item.isFile() && !item.isDirectory())) continue;
       if (item.name.toLowerCase().includes(needle)) matches.push({ path: child, kind: item.isDirectory() ? 'folder' : 'file' });
       if (!item.isDirectory()) continue;
-      if (depth >= 5 || folders.length >= 160) { truncated = true; continue; }
+      if (depth >= 5 || folders.length >= 160) {
+        truncated = true;
+        continue;
+      }
       try {
         await resolveDesktop(root, child, true);
         folders.push({ name: child, depth: depth + 1 });
-      } catch { /* پوشهٔ جابه‌جا شده یا لینک را رد کن. */ }
+      } catch {
+        // اگه پوشه وسط جست‌وجو جابه‌جا شد، هنوز می‌شه بقیهٔ نتیجه‌ها رو برگردوند.
+      }
     }
   }
   return { folder: from, matches, truncated };
@@ -185,6 +222,15 @@ export async function handleLocalDesktopJob(roots, job) {
   const alias = windowsRoot(job.root);
   const root = roots.get(alias);
   if (!root) throw new Error('This project folder has not been granted locally');
+  if (process.platform === 'win32' && (job.kind === 'list' || job.kind === 'find')) {
+    const { subpath } = await resolveDesktop(root, job.path, true);
+    const list = await runWindowsScript(new URL('./windows-directory.ps1', import.meta.url), {
+      folder: root.folder, device: String(root.identity.dev), inode: String(root.identity.ino), subpath,
+      query: job.kind === 'find' ? windowsQuery(job.query) : null, patterns: windowsDirectoryPatterns
+    }, 9500);
+    if (job.kind === 'list') list.entries.sort((a, b) => a.name.localeCompare(b.name));
+    return { root: alias, ...list };
+  }
   if (job.kind === 'list') return { root: alias, ...await listFolder(root, job.path) };
   if (job.kind === 'find') {
     return { root: alias, ...await findNames(root, desktopRelative(job.path, true), windowsQuery(job.query)) };
@@ -194,24 +240,38 @@ export async function handleLocalDesktopJob(roots, job) {
     const range = job.range === undefined ? undefined : windowsLineRange(job.range.first, job.range.count);
     const file = await readText(root, job.path, { range, forEdit: job.forEdit });
     if (range) return { root: alias, ...file };
-    return { root: alias, path: file.subpath, text: file.text, hash: file.hash, ...(job.forEdit ? { rootStamp: root.stamp } : {}) };
+    return { root: alias, path: file.subpath, text: file.text, hash: file.hash,
+      ...(job.forEdit ? { rootStamp: root.stamp, fileStamp: file.fileStamp } : {}) };
   }
   if (job.kind !== 'replace' || !/^[a-f0-9]{64}$/.test(job.baseHash ?? '') || !/^[a-f0-9]{64}$/.test(job.nextHash ?? '')) {
     throw new Error('Invalid Windows folder job');
   }
-  // اثر تأیید به همان پوشه و همان نسخهٔ فایل محدود است.
-  if (!root.writable || (job.root !== undefined && job.rootStamp !== root.stamp)) {
+  if (!root.writable || job.root === undefined || job.rootStamp !== root.stamp) {
     throw new Error('The registered folder or its write permission changed after the preview');
   }
   const file = await readText(root, job.path, { forEdit: true });
+  if (file.fileStamp !== job.fileStamp) throw new Error('The approved file identity changed');
+  if (!Number.isSafeInteger(job.until) || job.until <= Date.now()) throw new Error('The approval expired');
   if (file.hash !== job.baseHash) throw new Error('The file changed after the preview');
   const replacement = desktopReplacement(file.text, job.before, job.after);
   if (await desktopHash(replacement) !== job.nextHash) throw new Error('The proposed write does not match the approval');
+  if (process.platform === 'win32') {
+    const remaining = job.until - Date.now();
+    if (remaining <= 0) throw new Error('The approval expired');
+    const result = await runWindowsScript(new URL('./windows-write.ps1', import.meta.url), {
+      path: file.path, device: file.device, inode: file.inode, until: job.until,
+      before: job.baseHash, after: job.nextHash, data: Buffer.from(replacement).toString('base64')
+    }, 60_000);
+    if (result.hash !== job.nextHash) throw new Error('The final file failed readback verification');
+    return { root: alias, path: file.subpath, hash: result.hash };
+  }
   const parent = resolve(file.path, '..');
   const scratch = join(parent, '.godpouri-' + randomUUID());
   try {
     await writeFile(scratch, replacement, { flag: 'wx', mode: 0o600 });
+    // آماده کردن فایل موقت وقت می‌گیره. نسخهٔ قبلی رو تا جای ممکن نزدیک به تعویض دوباره بخون.
     if ((await readText(root, job.path)).hash !== job.baseHash) throw new Error('The file changed before writing');
+    if (Date.now() >= job.until) throw new Error('The approval expired');
     await rename(scratch, file.path);
   } finally {
     await rm(scratch, { force: true });

@@ -1,4 +1,4 @@
-# این کد مال گادپوریه — اتصال ویندوز با نشانی و کلیدهای همان حساب.
+﻿param([switch]$Console)
 $ErrorActionPreference = 'Stop'
 $null = Get-Command node -ErrorAction Stop
 
@@ -8,26 +8,34 @@ function Read-BridgeSecret([string] $Prompt) {
     try {
         [Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer)
     } finally {
+        # این بافر دست خودمونه. حتی اگه خوندن ورودی خطا داد باید همین‌جا پاکش کنیم.
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($buffer)
         $secret.Dispose()
     }
 }
 
-$godpouriOrigin = (Read-Host 'Private ChatGPT Site URL').Trim()
-$godpouriBridgeKey = Read-BridgeSecret 'Windows BRIDGE_KEY'
-$godpouriSiteToken = Read-BridgeSecret 'Site service token'
-$godpouriDesktopChoice = (Read-Host 'Include my Windows Desktop? (y/N)') -match '^[yY]$'
-$godpouriBridgeConfig = [ordered]@{
-    siteOrigin = $godpouriOrigin
-    bridgeKey = $godpouriBridgeKey
-    siteToken = $godpouriSiteToken
-    includeDesktop = $godpouriDesktopChoice
+if ($Console) {
+    $godpouriBridgeConfig = [ordered]@{
+        siteOrigin = (Read-Host 'Private ChatGPT Site URL').Trim()
+        bridgeKey = Read-BridgeSecret 'Windows BRIDGE_KEY'
+        siteToken = Read-BridgeSecret 'Site service token'
+        includeDesktop = (Read-Host 'Include my Windows Desktop? (y/N)') -match '^[yY]$'
+        allowDeviceActions = (Read-Host 'Allow file and app requests that I review on this PC? (y/N)') -match '^[yY]$'
+    }
+} else {
+    $godpouriBridgeConfig = & (Join-Path $PSScriptRoot 'windows-connect.ps1')
+    if (!$godpouriBridgeConfig) { return }
 }
 $godpouriPriorMode = $env:CHAT_APPROVAL_DEMO_RUN
 try {
     $env:CHAT_APPROVAL_DEMO_RUN = '1'
-    ConvertTo-Json -InputObject $godpouriBridgeConfig -Compress | node (Join-Path $PSScriptRoot 'bridge.mjs')
-    if ($LASTEXITCODE -ne 0) { throw 'The godpouri bridge stopped before completing setup.' }
+    $bridgeScript = Join-Path $PSScriptRoot 'bridge.mjs'
+    # کلیدها رو از ورودی استاندارد بده که توی خط فرمان پردازه دیده نشن.
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    ConvertTo-Json -InputObject $godpouriBridgeConfig -Depth 6 -Compress | node $bridgeScript
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The godpouri bridge stopped before completing setup.'
+    }
 } finally {
     $env:CHAT_APPROVAL_DEMO_RUN = $godpouriPriorMode
     Remove-Variable godpouriBridgeConfig, godpouriBridgeKey, godpouriSiteToken -ErrorAction SilentlyContinue

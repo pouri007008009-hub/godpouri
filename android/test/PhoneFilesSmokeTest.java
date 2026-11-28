@@ -1,4 +1,3 @@
-// گادپوری — تست با فایل‌های ساختگی و مجوز واقعی انتخاب‌گر اندروید.
 package io.godpouri.companion;
 
 import android.app.Activity;
@@ -25,6 +24,8 @@ public final class PhoneFilesSmokeTest extends Instrumentation {
     public void onStart() {
         Bundle result = new Bundle();
         try {
+            String shown = DeviceDocuments.reviewText("می‌رسد\u202eپایان\nسطر دوم");
+            require(shown.equals("می‌رسد[U+202E]پایان\nسطر دوم"), "unexpected review text");
             verifyOperations();
             result.putString("stream", "\nPASS android native SAF: list, read-only, stale preview, collision, move and delete\n");
             finish(Activity.RESULT_OK, result);
@@ -37,6 +38,7 @@ public final class PhoneFilesSmokeTest extends Instrumentation {
     private void verifyOperations() throws Exception {
         ContentResolver resolver = getTargetContext().getContentResolver();
         Uri tree = null;
+        // این تست واقعاً فایل پاک می‌کنه. فقط همون پوشهٔ آزمایشی رو از بین مجوزهای گوشی بردار.
         for (UriPermission permission : resolver.getPersistedUriPermissions()) {
             if (permission.isReadPermission() && permission.isWritePermission() &&
                 DocumentsContract.getTreeDocumentId(permission.getUri()).equals("primary:Documents/godpouri-qa")) {
@@ -44,6 +46,7 @@ public final class PhoneFilesSmokeTest extends Instrumentation {
             }
         }
         require(tree != null, "test folder must be granted in the Android picker");
+        PathGrantSmoke.verify(resolver, tree, new java.io.File(getTargetContext().getCacheDir(),"godpouri-test-transfer"));
         PhoneFiles files = new PhoneFiles(resolver, tree, true);
         PhoneFiles readOnly = new PhoneFiles(resolver, tree, false);
         require(contains(files, "", "qa-move.txt"), "source fixture missing");
@@ -53,6 +56,7 @@ public final class PhoneFilesSmokeTest extends Instrumentation {
         rejects(files, job("inspect", "move", "qa-collision.txt", "Archive"));
 
         JSONObject stale = job("inspect", "delete", "qa-stale.txt", null);
+        // نسخه‌ای که کاربر توی پیش‌نمایش دیده رو نگه دار، بعد فایل ساختگی رو جداگانه عوض کن.
         JSONObject inspected = files.handle(stale);
         Uri staleUri = DocumentsContract.buildDocumentUriUsingTree(tree, "primary:Documents/godpouri-qa/qa-stale.txt");
         try (OutputStream output = resolver.openOutputStream(staleUri, "wt")) {
@@ -87,7 +91,9 @@ public final class PhoneFilesSmokeTest extends Instrumentation {
 
     private static boolean contains(PhoneFiles files, String directory, String name) throws Exception {
         JSONArray results = files.handle(new JSONObject().put("kind", "list").put("path", directory)).getJSONArray("entries");
-        for (int i = 0; i < results.length(); i++) if (name.equals(results.getJSONObject(i).getString("name"))) return true;
+        for (int i = 0; i < results.length(); i++) {
+            if (name.equals(results.getJSONObject(i).getString("name"))) return true;
+        }
         return false;
     }
 

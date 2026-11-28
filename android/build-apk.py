@@ -1,4 +1,4 @@
-"""گادپوری — ساخت محلی APK آزمایشی با SDK نصب‌شده و کلید موقت."""
+"""ساخت و امضای برنامهٔ اندروید گادپوری با ابزارهای نصب‌شده روی ویندوز."""
 
 import argparse
 import getpass
@@ -16,6 +16,21 @@ def run(*parts, env=None):
     subprocess.run([str(part) for part in parts], check=True, env=env)
 
 
+def android_sources(source, work, instrumentation):
+    manifest = source / "AndroidManifest.xml"
+    if not instrumentation:
+        return sorted(source.glob("*.java")), manifest
+
+    # تست روی فایل واقعی کار می‌کنه. اسم اجراکننده‌اش رو فقط توی کپی موقت مانیفست بنویس.
+    test_manifest = work / manifest.name
+    runner = ('<instrumentation android:name=".PhoneFilesSmokeTest" '
+              'android:targetPackage="io.godpouri.companion" />')
+    content = manifest.read_text(encoding="utf-8")
+    test_manifest.write_text(content.replace("</manifest>", f"  {runner}\n</manifest>"), encoding="utf-8")
+    ET.parse(test_manifest)
+    return sorted(source.rglob("*.java")), test_manifest
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jdk", type=Path, required=True)
@@ -31,7 +46,10 @@ def main():
     source = Path(__file__).resolve().parent
     sdk = args.build_tools.resolve()
     platform = args.platform.resolve()
-    java, javac, keytool = (args.jdk.resolve() / "bin" / (name + ".exe") for name in ("java", "javac", "keytool"))
+    jdk_bin = args.jdk.resolve() / "bin"
+    java = jdk_bin / "java.exe"
+    javac = jdk_bin / "javac.exe"
+    keytool = jdk_bin / "keytool.exe"
     password_name = "GODPOURI_APK_SIGNING_PASSWORD"
     if args.keystore:
         signing_password = os.environ.get(password_name) or getpass.getpass("Android signing key password: ")
@@ -47,17 +65,7 @@ def main():
         work = Path(directory)
         classes = work / "classes"
         classes.mkdir()
-        if args.instrumentation:
-            java_sources = sorted(source.rglob("*.java"))
-            manifest = work / "AndroidManifest.xml"
-            content = (source / "AndroidManifest.xml").read_text(encoding="utf-8")
-            test_runner = ('<instrumentation android:name=".PhoneFilesSmokeTest" '
-                           'android:targetPackage="io.godpouri.companion" />')
-            manifest.write_text(content.replace("</manifest>", f"  {test_runner}\n</manifest>"), encoding="utf-8")
-            ET.parse(manifest)
-        else:
-            java_sources = sorted(source.glob("*.java"))
-            manifest = source / "AndroidManifest.xml"
+        java_sources, manifest = android_sources(source, work, args.instrumentation)
         run(javac, "-encoding", "UTF-8", "--release", "8", "-classpath", platform, "-d", classes, *java_sources)
         run(java, "-cp", sdk / "lib/d8.jar", "com.android.tools.r8.D8", "--release",
             "--min-api", 26, "--lib", platform, "--output", work, *sorted(classes.rglob("*.class")))
@@ -68,7 +76,7 @@ def main():
             archive.write(work / "classes.dex", "classes.dex")
         run(sdk / "zipalign.exe", "-f", 4, draft, aligned)
 
-        # کلید انتشار ثابت می‌ماند تا نسخهٔ بعدی روی نسخهٔ قبلی نصب شود.
+        # کلید آزمایش با پوشهٔ موقت پاک می‌شه. برای به‌روزرسانی برنامهٔ نصب‌شده، کلید انتشار قبلی لازمه.
         if args.keystore:
             keystore, alias = args.keystore.resolve(strict=True), args.key_alias
         else:

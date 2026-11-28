@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- گادپوری: مجوز عمومی حافظه لازم نیست. انتخاب پوشه را خود اندروید انجام می‌دهد. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.godpouri.companion" android:versionCode="43" android:versionName="4.2.1">
+    package="io.godpouri.companion" android:versionCode="46" android:versionName="4.5.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <!-- برای دسترسی به فایل‌ها، مجوز رو از انتخاب‌گر پوشه می‌گیریم. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <application android:label="godpouri" android:allowBackup="false"
         android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:supportsRtl="true">
@@ -16,6 +22,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".DeviceActionActivity" android:exported="false" />
         <service android:name=".BridgeService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

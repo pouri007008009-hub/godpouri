@@ -1,4 +1,3 @@
-// این کد مال گادپوریه — فقط به همان درختی سر می‌زنیم که صاحب گوشی انتخاب کرده است.
 package io.godpouri.companion;
 
 import android.content.ContentResolver;
@@ -19,6 +18,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class PhoneFiles {
+    static final class FileProblem extends IOException {
+        FileProblem(String message) { super(message); }
+    }
+
     private static final long MAX_WRITE_BYTES = 64L * 1024 * 1024;
     private static final String[] COLUMNS = {
         Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
@@ -65,10 +68,10 @@ final class PhoneFiles {
     JSONObject handle(JSONObject request) throws Exception {
         String kind = request.getString("kind");
         if (kind.equals("list")) return list(path(request.getString("path"), true));
-        if (!kind.equals("inspect") && !kind.equals("apply")) throw new IOException("نوع درخواست گوشی معتبر نیست.");
-        if (!writable) throw new IOException("جابه‌جایی و حذف در نشست گوشی فعال نیست.");
+        if (!kind.equals("inspect") && !kind.equals("apply")) throw new FileProblem("نوع درخواست گوشی معتبر نیست.");
+        if (!writable) throw new FileProblem("جابه‌جایی و حذف در نشست گوشی فعال نیست.");
         String action = request.getString("action");
-        if (!action.equals("move") && !action.equals("delete")) throw new IOException("عملیات گوشی معتبر نیست.");
+        if (!action.equals("move") && !action.equals("delete")) throw new FileProblem("عملیات گوشی معتبر نیست.");
         String source = path(request.getString("path"), false);
         String destination = action.equals("move") ? path(request.getString("destination"), true) : null;
         Candidate candidate = inspect(source, destination);
@@ -78,13 +81,13 @@ final class PhoneFiles {
         }
         if (!candidate.sourceStamp.equals(request.optString("sourceStamp")) ||
             (destination != null && !candidate.destinationStamp.equals(request.optString("destinationStamp")))) {
-            throw new IOException("فایل یا پوشهٔ مقصد پس از پیش‌نمایش تغییر کرده است.");
+            throw new FileProblem("فایل یا پوشهٔ مقصد پس از پیش‌نمایش تغییر کرده است.");
         }
-        // گادپوری: پیش از عمل، دوباره شناسه و نسخهٔ همان فایل را بررسی کن.
+        // حساب کردن هش فایل بزرگ زمان می‌بره. مهلت درخواست رو بعد از خوندن فایل هم ببین.
         if (Thread.currentThread().isInterrupted() || request.optLong("until") <= System.currentTimeMillis()) {
-            throw new IOException("مهلت تأیید این درخواست گذشته است.");
+            throw new FileProblem("مهلت تأیید این درخواست گذشته است.");
         }
-        apply(candidate);
+        apply(candidate, request.getLong("until"));
         return new JSONObject().put("verified", true);
     }
 
@@ -94,7 +97,10 @@ final class PhoneFiles {
         try (Cursor rows = children(folder(path))) {
             int inspected = 0;
             while (rows.moveToNext()) {
-                if (++inspected > 300 || entries.length() >= 60) { truncated = true; break; }
+                if (++inspected > 300 || entries.length() >= 60) {
+                    truncated = true;
+                    break;
+                }
                 Entry item = new Entry(rows);
                 if (!allowedName(item.name)) continue;
                 entries.put(new JSONObject().put("name", item.name).put("kind", item.directory ? "folder" : "file"));
@@ -106,46 +112,55 @@ final class PhoneFiles {
     private Candidate inspect(String source, String destination) throws Exception {
         int lastSlash = source.lastIndexOf('/');
         String itemName = source.substring(lastSlash + 1);
-        String parentId = folder(lastSlash < 0 ? "" : source.substring(0, lastSlash));
+        String parentPath = lastSlash < 0 ? "" : source.substring(0, lastSlash);
+        String parentId = folder(parentPath);
         Entry item = find(parentId, itemName);
         if (item == null || item.directory || item.size < 0 || item.modified <= 0) {
-            throw new IOException("فایل پیدا نشد یا اطلاعات کافی برای تأیید هویت آن ندارد.");
+            throw new FileProblem("فایل پیدا نشد یا اطلاعات کافی برای تأیید هویت آن ندارد.");
         }
         String destinationId = null;
         String destinationStamp = null;
         if (destination == null) {
-            if ((item.flags & Document.FLAG_SUPPORTS_DELETE) == 0) throw new IOException("این ارائه‌دهنده اجازهٔ حذف فایل را نمی‌دهد.");
+            if ((item.flags & Document.FLAG_SUPPORTS_DELETE) == 0) throw new FileProblem("این ارائه‌دهنده اجازهٔ حذف فایل را نمی‌دهد.");
         } else {
-            if ((item.flags & Document.FLAG_SUPPORTS_MOVE) == 0) throw new IOException("این ارائه‌دهنده جابه‌جایی مستقیم فایل را پشتیبانی نمی‌کند.");
+            if ((item.flags & Document.FLAG_SUPPORTS_MOVE) == 0) throw new FileProblem("این ارائه‌دهنده جابه‌جایی مستقیم فایل را پشتیبانی نمی‌کند.");
             destinationId = folder(destination);
             if (parentId.equals(destinationId) || find(destinationId, item.name) != null) {
-                throw new IOException("مقصد باید متفاوت و بدون فایل هم‌نام باشد.");
+                throw new FileProblem("مقصد باید متفاوت و بدون فایل هم‌نام باشد.");
             }
             destinationStamp = stamp("destination", destination, destinationId);
         }
-        if (item.size > MAX_WRITE_BYTES) throw new IOException("برای تغییر، اندازهٔ فایل باید حداکثر ۶۴ مگابایت باشد.");
+        if (item.size > MAX_WRITE_BYTES) throw new FileProblem("برای تغییر، اندازهٔ فایل باید حداکثر ۶۴ مگابایت باشد.");
         String contentHash = hashFile(item);
         Entry checked = find(parentId, itemName);
-        if (!item.sameVersion(checked)) throw new IOException("فایل هنگام بررسی تغییر کرد.");
+        if (!item.sameVersion(checked)) throw new FileProblem("فایل هنگام بررسی تغییر کرد.");
         String sourceStamp = stamp("source", source, parentId, item.id, Long.toString(item.size),
             Long.toString(item.modified), contentHash);
         return new Candidate(item, parentId, destinationId, sourceStamp, destinationStamp, contentHash);
     }
 
-    private void apply(Candidate candidate) throws Exception {
+    private void apply(Candidate candidate, long until) throws Exception {
+        Entry current = find(candidate.parentId, candidate.item.name);
+        if (!candidate.item.sameVersion(current) || !candidate.contentHash.equals(hashFile(current))) {
+            throw new FileProblem("نسخهٔ فایل هنگام تأیید نهایی عوض شد.");
+        }
+        if (candidate.destinationId != null && find(candidate.destinationId, candidate.item.name) != null) {
+            throw new FileProblem("فایل هم‌نامی در مقصد وجود دارد.");
+        }
+        if (Thread.currentThread().isInterrupted() || until <= System.currentTimeMillis()) throw new FileProblem("مهلت اقدام گذشته است.");
         Uri source = doc(candidate.item.id);
         if (candidate.destinationId == null) {
-            if (!DocumentsContract.deleteDocument(resolver, source)) throw new IOException("اندروید حذف را تأیید نکرد.");
+            if (!DocumentsContract.deleteDocument(resolver, source)) throw new FileProblem("اندروید حذف را تأیید نکرد.");
         } else {
             Uri moved = DocumentsContract.moveDocument(resolver, source, doc(candidate.parentId), doc(candidate.destinationId));
-            if (moved == null) throw new IOException("اندروید جابه‌جایی را تأیید نکرد.");
+            if (moved == null) throw new FileProblem("اندروید جابه‌جایی را تأیید نکرد.");
             Entry result = find(candidate.destinationId, candidate.item.name);
             if (result == null || !result.id.equals(DocumentsContract.getDocumentId(moved)) ||
                 result.size != candidate.item.size || !candidate.contentHash.equals(hashFile(result))) {
-                throw new IOException("فایل مقصد پس از جابه‌جایی قابل‌تأیید نبود.");
+                throw new FileProblem("فایل مقصد پس از جابه‌جایی قابل‌تأیید نبود.");
             }
         }
-        if (find(candidate.parentId, candidate.item.name) != null) throw new IOException("غیبت فایل در مسیر قبلی تأیید نشد.");
+        if (find(candidate.parentId, candidate.item.name) != null) throw new FileProblem("غیبت فایل در مسیر قبلی تأیید نشد.");
     }
 
     private Uri doc(String id) {
@@ -155,19 +170,19 @@ final class PhoneFiles {
     private Cursor children(String parent) throws IOException {
         Uri uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
         Cursor rows = resolver.query(uri, COLUMNS, null, null, null);
-        if (rows == null) throw new IOException("اندروید فهرست پوشه را در اختیار برنامه نگذاشت.");
+        if (rows == null) throw new FileProblem("اندروید فهرست پوشه را در اختیار برنامه نگذاشت.");
         return rows;
     }
 
     private String folder(String path) throws IOException {
-        String folder = rootId;
-        if (path.isEmpty()) return folder;
+        String folderId = rootId;
+        if (path.isEmpty()) return folderId;
         for (String name : path.split("/")) {
-            Entry item = find(folder, name);
-            if (item == null || !item.directory) throw new IOException("پوشهٔ انتخاب‌شده پیدا نشد.");
-            folder = item.id;
+            Entry item = find(folderId, name);
+            if (item == null || !item.directory) throw new FileProblem("پوشهٔ انتخاب‌شده پیدا نشد.");
+            folderId = item.id;
         }
-        return folder;
+        return folderId;
     }
 
     private Entry find(String parent, String name) throws IOException {
@@ -175,9 +190,9 @@ final class PhoneFiles {
         try (Cursor rows = children(parent)) {
             int inspected = 0;
             while (rows.moveToNext()) {
-                if (++inspected > 1200) throw new IOException("پوشه برای بررسی مطمئن خیلی بزرگ است.");
+                if (++inspected > 1200) throw new FileProblem("پوشه برای بررسی مطمئن خیلی بزرگ است.");
                 if (!name.equals(rows.getString(1))) continue;
-                if (found != null) throw new IOException("چند مورد هم‌نام وجود دارد.");
+                if (found != null) throw new FileProblem("چند مورد هم‌نام وجود دارد.");
                 found = new Entry(rows);
             }
         }
@@ -186,15 +201,16 @@ final class PhoneFiles {
 
     private static String path(String value, boolean allowRoot) throws IOException {
         if (value.isEmpty() && allowRoot) return "";
-        if (value.length() > 220) throw new IOException("مسیر طولانی است.");
+        if (value.length() > 220) throw new FileProblem("مسیر طولانی است.");
         for (String part : value.split("/", -1)) {
-            if (!allowedName(part)) throw new IOException("مسیر گوشی معتبر نیست.");
+            if (!allowedName(part)) throw new FileProblem("مسیر گوشی معتبر نیست.");
         }
         return value;
     }
 
     private static boolean allowedName(String value) {
         return value != null && !value.isEmpty() && value.length() <= 220 && !value.contains("/") &&
+            !value.matches(".*[\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069].*") &&
             !value.endsWith(".") && !value.endsWith(" ") && !BLOCKED.matcher(value).find() &&
             !DEVICE.matcher(value).find() && !INVALID.matcher(value).find();
     }
@@ -203,23 +219,24 @@ final class PhoneFiles {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         byte[] block = new byte[64 * 1024];
         long total = 0;
-        // گادپوری: اثر انگشت محتوا روی گوشی ساخته می‌شود و محتوای فایل ارسال نمی‌شود.
+        // فایل تا ۶۴ مگابایت جا داره. برای هش کردنش یه بافر کوچیک رو دوباره استفاده کن.
         try (InputStream input = resolver.openInputStream(doc(item.id))) {
-            if (input == null) throw new IOException("فایل برای بررسی باز نشد.");
+            if (input == null) throw new FileProblem("فایل برای بررسی باز نشد.");
             int size;
             while ((size = input.read(block)) != -1) {
                 total += size;
                 if (total > MAX_WRITE_BYTES || Thread.currentThread().isInterrupted()) {
-                    throw new IOException("بررسی محتوای فایل کامل نشد.");
+                    throw new FileProblem("بررسی محتوای فایل کامل نشد.");
                 }
                 digest.update(block, 0, size);
             }
         }
-        if (total != item.size) throw new IOException("اندازهٔ فایل هنگام بررسی تغییر کرد.");
+        if (total != item.size) throw new FileProblem("اندازهٔ فایل هنگام بررسی تغییر کرد.");
         return hex(digest.digest());
     }
 
     private String stamp(String... values) throws NoSuchAlgorithmException {
+        // یه پوشه رو دوباره هم انتخاب کنی، نشست جدیده. پیش‌نمایش قبلی باید به همون اتصال قبلی تعلق داشته باشه.
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         digest.update((tree + "\n" + session + "\n").getBytes(StandardCharsets.UTF_8));
         for (String value : values) {
@@ -230,7 +247,11 @@ final class PhoneFiles {
 
     private static String hex(byte[] bytes) {
         StringBuilder result = new StringBuilder(64);
-        for (byte value : bytes) result.append(Character.forDigit((value & 0xff) >>> 4, 16)).append(Character.forDigit(value & 15, 16));
+        for (byte value : bytes) {
+            int unsigned = value & 0xff;
+            result.append(Character.forDigit(unsigned >>> 4, 16));
+            result.append(Character.forDigit(unsigned & 15, 16));
+        }
         return result.toString();
     }
 
